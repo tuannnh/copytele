@@ -57,6 +57,13 @@ class TgfsOperations(pyfuse3.Operations):
             )
         except OSError as e:
             raise pyfuse3.FUSEError(e.errno or errno.EIO)
+        except Exception:
+            # Anything else (a cancelled Telegram download, a library bug) must
+            # fail just this request: escaping here ends pyfuse3.main and the
+            # whole mount with it, leaving copyparty writing to the bare
+            # mountpoint on local disk.
+            log.exception("%s failed; returning EIO", getattr(fn, "__name__", fn))
+            raise pyfuse3.FUSEError(errno.EIO) from None
 
     def _attr(self, n: Inode) -> pyfuse3.EntryAttributes:
         a = pyfuse3.EntryAttributes()
