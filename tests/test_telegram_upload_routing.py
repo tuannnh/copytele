@@ -81,3 +81,60 @@ def test_small_parallel_can_be_switched_off(monkeypatch):
     b = _backend()
     assert b._small_fast is False
     assert asyncio.run(b._upload(b"z" * 10)) == 101
+
+
+class DroppingClient(FakeClient):
+    """Fails once as if Telegram dropped the connection, then works once
+    connect() has been called again."""
+
+    def __init__(self):
+        super().__init__()
+        self.connected = False
+        self.connects = 0
+
+    def is_connected(self):
+        return self.connected
+
+    async def connect(self):
+        self.connects += 1
+        self.connected = True
+
+    async def delete_messages(self, entity, ids):
+        if not self.connected:
+            raise ConnectionError("Cannot send requests while disconnected")
+        return ids
+
+
+def test_retry_reconnects_a_dropped_client(monkeypatch):
+    import tgfs.telegram as tg
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(tg.asyncio, "sleep", no_sleep)
+    b = _backend()
+    b._client = DroppingClient()
+    asyncio.run(b._delete(42))
+    assert b._client.connects == 1
+
+
+def test_downloads_are_capped(monkeypatch):
+    monkeypatch.setenv("TGFS_MAX_DOWNLOADS", "2")
+    b = _backend()
+    live = peak = 0
+
+    async def fake(handle):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01)
+        live -= 1
+        return b"x"
+
+    b._download_unlimited = fake
+
+    async def many():
+        return await asyncio.gather(*(b._download(i) for i in range(10)))
+
+    assert asyncio.run(many()) == [b"x"] * 10
+    assert peak == 2

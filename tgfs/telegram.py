@@ -16,6 +16,7 @@ from typing import Any
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from telethon.errors.common import InvalidBufferError
 from telethon.tl.types import DocumentAttributeFilename
 
 from .asyncbridge import AsyncLoop
@@ -48,6 +49,12 @@ class TelegramBackend:
         # spread small blobs over several connections too (TGFS_SMALL_PARALLEL=0 disables)
         self._small_fast = os.environ.get("TGFS_SMALL_PARALLEL", "1") != "0"
         self._small_fail = 0
+        # Cap concurrent blob downloads. copyparty's tag reader alone runs 12
+        # files at once, each fanning out over `conns` connections; that many
+        # requests get HTTP 429 and Telegram then drops the main connection.
+        self._max_downloads = max(1, int(os.environ.get("TGFS_MAX_DOWNLOADS", "4")))
+        self._down_sem: asyncio.Semaphore | None = None
+        self._reconnect_lock: asyncio.Lock | None = None
         if connect:
             self.loop.call(self._connect())
 
@@ -164,7 +171,7 @@ class TelegramBackend:
                 wait = int(ex.seconds) + 1
                 log.warning("FloodWait on %s: sleeping %ss", what, wait)
                 await asyncio.sleep(wait)
-            except (ConnectionError, OSError) as ex:
+            except (ConnectionError, OSError, InvalidBufferError) as ex:
                 attempt += 1
                 if attempt >= _MAX_RETRIES:
                     raise
@@ -174,6 +181,34 @@ class TelegramBackend:
                     what, ex, attempt, _MAX_RETRIES, backoff,
                 )
                 await asyncio.sleep(backoff)
+                await self._ensure_connected()
+
+    async def _ensure_connected(self) -> None:
+        """Reconnect the main client if Telegram dropped it.
+
+        Telethon does not reconnect by itself after some errors (an HTTP 429
+        answer on the main connection, for one): every later request fails
+        with "Cannot send requests while disconnected" until connect() is
+        called again."""
+        if self._reconnect_lock is None:
+            self._reconnect_lock = asyncio.Lock()
+        async with self._reconnect_lock:
+            client = self.client
+            if client.is_connected():
+                return
+            log.warning("telegram connection lost; reconnecting")
+            try:
+                await client.connect()
+            except Exception as ex:  # next retry tries again
+                log.warning("reconnect failed: %s", ex)
+                return
+            pools, self._pools = self._pools, {}
+            for pool in pools.values():
+                try:
+                    await pool.reset()
+                except Exception:
+                    pass
+            log.info("telegram connection restored")
 
     # ----- Backend interface ----------------------------------------------
     def upload(self, data: bytes) -> int:
@@ -227,6 +262,12 @@ class TelegramBackend:
         return await self._with_retry("upload", go)
 
     async def _download(self, handle: int) -> bytes:
+        if self._down_sem is None:
+            self._down_sem = asyncio.Semaphore(self._max_downloads)
+        async with self._down_sem:
+            return await self._download_unlimited(handle)
+
+    async def _download_unlimited(self, handle: int) -> bytes:
         async def go():
             msg = await self.client.get_messages(self._entity, ids=handle)
             if msg is None or msg.media is None:
