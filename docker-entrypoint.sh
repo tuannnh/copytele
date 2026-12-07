@@ -114,4 +114,16 @@ python -m copyparty \
     --hist "$HIST" \
     "$@" &
 CP_PID=$!
+
+# If tgfs dies or the mount disappears, copyparty would keep serving the bare
+# mountpoint: listings look empty and new uploads land on the container's local
+# disk instead of Telegram. Stop instead, so Docker restarts the container.
+while kill -0 "$CP_PID" 2>/dev/null; do
+    if ! kill -0 "$MOUNT_PID" 2>/dev/null || ! is_mounted; then
+        echo "[entrypoint] ERROR: tgfs mount at $MNT is gone; stopping copyparty"
+        exit 1
+    fi
+    sleep 5 &
+    wait $! || true
+done
 wait "$CP_PID"
